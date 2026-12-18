@@ -8,6 +8,18 @@ __pycache__/
 venv/
 env/
 
+# Trainer persisted settings
+trainer_config.json
+*.trainer_backup_*
+
+# PyInstaller build output
+build/
+dist/
+*.spec
+
+# Local agent/tooling metadata
+.commandcode/
+
 # IDE & OS metadata
 .vscode/
 .idea/

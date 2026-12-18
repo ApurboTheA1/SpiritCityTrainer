@@ -10,20 +10,26 @@ from __future__ import annotations
 
 import ctypes
 import os
+import shutil
 import struct
 import threading
 import time
 from ctypes import wintypes
-from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from dataclasses import dataclass, field, replace
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 
 # --- Win32 API Setup ---
 k32 = ctypes.WinDLL("kernel32", use_last_error=True)
 psapi = ctypes.WinDLL("psapi", use_last_error=True)
+try:
+    version_dll: Any = ctypes.WinDLL("version", use_last_error=True)
+except OSError:  # pragma: no cover - version.dll is present on all supported Windows builds
+    version_dll = None
 
 PROCESS_ALL_ACCESS = 0x1F0FFF
 MEM_COMMIT_RESERVE = 0x3000
+MEM_RELEASE = 0x8000
 PAGE_EXECUTE_READWRITE = 0x40
 TH32CS_SNAPPROCESS = 0x00000002
 WAIT_TIMEOUT = 0x00000102
@@ -89,6 +95,8 @@ k32.VirtualProtectEx.argtypes = [
     wintypes.DWORD,
     ctypes.POINTER(wintypes.DWORD),
 ]
+k32.VirtualFreeEx.restype = wintypes.BOOL
+k32.VirtualFreeEx.argtypes = [wintypes.HANDLE, ctypes.c_void_p, ctypes.c_size_t, wintypes.DWORD]
 k32.FlushInstructionCache.restype = wintypes.BOOL
 k32.FlushInstructionCache.argtypes = [wintypes.HANDLE, ctypes.c_void_p, ctypes.c_size_t]
 psapi.EnumProcessModulesEx.restype = wintypes.BOOL
@@ -99,6 +107,68 @@ psapi.EnumProcessModulesEx.argtypes = [
     ctypes.POINTER(wintypes.DWORD),
     wintypes.DWORD,
 ]
+psapi.GetModuleFileNameExW.restype = wintypes.DWORD
+psapi.GetModuleFileNameExW.argtypes = [wintypes.HANDLE, wintypes.HMODULE, wintypes.LPWSTR, wintypes.DWORD]
+if version_dll is not None:
+    version_dll.GetFileVersionInfoSizeW.restype = wintypes.DWORD
+    version_dll.GetFileVersionInfoSizeW.argtypes = [wintypes.LPCWSTR, ctypes.POINTER(wintypes.DWORD)]
+    version_dll.GetFileVersionInfoW.restype = wintypes.BOOL
+    version_dll.GetFileVersionInfoW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p]
+    version_dll.VerQueryValueW.restype = wintypes.BOOL
+    version_dll.VerQueryValueW.argtypes = [
+        ctypes.c_void_p,
+        wintypes.LPCWSTR,
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(wintypes.UINT),
+    ]
+
+
+class _VSFixedFileInfo(ctypes.Structure):
+    _fields_ = [
+        ("dwSignature", wintypes.DWORD),
+        ("dwStrucVersion", wintypes.DWORD),
+        ("dwFileVersionMS", wintypes.DWORD),
+        ("dwFileVersionLS", wintypes.DWORD),
+        ("dwProductVersionMS", wintypes.DWORD),
+        ("dwProductVersionLS", wintypes.DWORD),
+        ("dwFileFlagsMask", wintypes.DWORD),
+        ("dwFileFlags", wintypes.DWORD),
+        ("dwFileOS", wintypes.DWORD),
+        ("dwFileType", wintypes.DWORD),
+        ("dwFileSubtype", wintypes.DWORD),
+        ("dwFileDateMS", wintypes.DWORD),
+        ("dwFileDateLS", wintypes.DWORD),
+    ]
+
+
+def read_file_version(path: str) -> str:
+    """Return the Windows FileVersion string for *path*, or "" when unavailable."""
+    if not path or version_dll is None:
+        return ""
+    try:
+        handle = wintypes.DWORD(0)
+        size = version_dll.GetFileVersionInfoSizeW(path, ctypes.byref(handle))
+        if not size:
+            return ""
+        buf = ctypes.create_string_buffer(size)
+        if not version_dll.GetFileVersionInfoW(path, 0, size, buf):
+            return ""
+        ptr = ctypes.c_void_p()
+        length = wintypes.UINT(0)
+        if not version_dll.VerQueryValueW(buf, "\\", ctypes.byref(ptr), ctypes.byref(length)):
+            return ""
+        if not ptr.value or length.value < ctypes.sizeof(_VSFixedFileInfo):
+            return ""
+        info = ctypes.cast(ptr, ctypes.POINTER(_VSFixedFileInfo)).contents
+        parts = (
+            (info.dwFileVersionMS >> 16) & 0xFFFF,
+            info.dwFileVersionMS & 0xFFFF,
+            (info.dwFileVersionLS >> 16) & 0xFFFF,
+            info.dwFileVersionLS & 0xFFFF,
+        )
+        return ".".join(str(p) for p in parts)
+    except Exception:
+        return ""
 
 
 def find_pid(exe_name: str = "SpiritCity-Win64-Shipping.exe") -> Optional[int]:
@@ -122,17 +192,33 @@ def find_pid(exe_name: str = "SpiritCity-Win64-Shipping.exe") -> Optional[int]:
     return None
 
 
+def parse_aob_pattern(pat: str) -> List[Optional[int]]:
+    """Parse an AOB signature string into a mask list (None = wildcard)."""
+    mask: List[Optional[int]] = []
+    for tok in pat.split():
+        if tok in ("?", "??"):
+            mask.append(None)
+        else:
+            if len(tok) != 2:
+                raise RuntimeError(f"Invalid AOB token '{tok}' in signature: {pat}")
+            try:
+                mask.append(int(tok, 16))
+            except ValueError:
+                raise RuntimeError(f"Invalid AOB token '{tok}' in signature: {pat}") from None
+    if all(b is None for b in mask):
+        raise RuntimeError(f"Invalid AOB signature without literal bytes: {pat}")
+    return mask
+
+
 def _aob_scan(text: bytes, base_addr: int, pat: str) -> int:
     """Fast AOB scan using longest literal byte-run + C-level bytes.find()."""
-    mask = [None if p in ("?", "??") else int(p, 16) for p in pat.split()]
+    mask = parse_aob_pattern(pat)
     best_start, best_len, cur_start = 0, 0, 0
     for i, val in enumerate(mask + [None]):
         if val is None:
             if i - cur_start > best_len:
                 best_start, best_len = cur_start, i - cur_start
             cur_start = i + 1
-    if best_len == 0:
-        raise RuntimeError(f"Invalid AOB signature without literal bytes: {pat}")
 
     anchor = bytes(mask[best_start : best_start + best_len])  # type: ignore[arg-type]
     checks = [
@@ -152,6 +238,119 @@ def _aob_scan(text: bytes, base_addr: int, pat: str) -> int:
                 return base_addr + off
         pos = hit + 1
     raise RuntimeError(f"AOB signature not found: {pat}")
+
+
+def check_prologue_bytes(cur_bytes: Optional[bytes], orig: bytes) -> str:
+    """Classify the first bytes at the hook site: 'ok', 'recover' (stale E9), or 'fail'."""
+    if cur_bytes == orig:
+        return "ok"
+    if cur_bytes and cur_bytes[0] == 0xE9:
+        return "recover"
+    return "fail"
+
+
+def decode_tarray_hdr(buf: bytes, off: int = 0) -> Tuple[int, int, int]:
+    """Decode a UE TArray header (ptr, count, capacity) from an in-memory buffer."""
+    if off < 0 or off + 16 > len(buf):
+        return 0, 0, 0
+    return struct.unpack_from("<QII", buf, off)
+
+
+def calc_level_progress(
+    curve: Sequence[Tuple[int, int]], total_xp: int, current_lvl: int
+) -> Tuple[float, int, int]:
+    """Return (normalized progress, xp remaining to next level, next threshold)."""
+    if not curve:
+        return 0.0, 0, 0
+    cur_thresh = next_thresh = 0
+    for lvl, xp_val in curve:
+        if lvl <= current_lvl:
+            cur_thresh = xp_val
+        if lvl >= current_lvl + 1:
+            next_thresh = xp_val
+            break
+    if next_thresh <= cur_thresh:
+        return 1.0, 0, next_thresh
+    span = next_thresh - cur_thresh
+    done = max(0, total_xp - cur_thresh)
+    return min(1.0, done / span), max(0, next_thresh - total_xp), next_thresh
+
+
+def xp_for_level(curve: Sequence[Tuple[int, int]], target_lvl: int) -> Optional[int]:
+    """Interpolate the cumulative XP threshold for *target_lvl* from the level curve."""
+    if not curve:
+        return None
+    prev_l, prev_x = curve[0]
+    if target_lvl <= prev_l:
+        return prev_x
+    for lvl, xp_val in curve[1:]:
+        if lvl >= target_lvl:
+            ratio = (target_lvl - prev_l) / max(1, lvl - prev_l)
+            return int(round(prev_x + ratio * (xp_val - prev_x)))
+        prev_l, prev_x = lvl, xp_val
+    return curve[-1][1]
+
+
+def classify_spirit_category(sid: int) -> str:
+    """Map a spirit ID to its room category."""
+    if sid in SPIRIT_SPECIAL_BEDROOM_IDS:
+        return "Bedroom"
+    for lo, hi, cat in SPIRIT_ID_RANGES:
+        if lo <= sid <= hi:
+            return cat
+    return "Bedroom"
+
+
+def location_condition_met(required_locs: Sequence[int], current_loc: int) -> bool:
+    """Spirit location conditions treat empty lists and the id 4 sentinel as 'Any Room'."""
+    if not required_locs or 4 in required_locs:
+        return True
+    return current_loc in required_locs
+
+
+def format_required_location(locs: Sequence[int]) -> str:
+    if not locs or list(locs) == [4]:
+        return "Any Room"
+    return "/".join(LOC_NAMES.get(l, str(l)) for l in locs)
+
+
+def sound_names_equal(a: str, b: str) -> bool:
+    return (a or "").strip().lower() == (b or "").strip().lower()
+
+
+def validate_room_state(room: Dict[str, Any]) -> Tuple[bool, str]:
+    """Validate live room ids against the known mapping tables (build-drift detector)."""
+    if not room:
+        return False, "Room state unavailable."
+    problems: List[str] = []
+    if room.get("location_id") not in LOC_NAMES:
+        problems.append(f"location id {room.get('location_id')!r}")
+    if room.get("time_of_day_id") not in TOD_NAMES:
+        problems.append(f"time-of-day id {room.get('time_of_day_id')!r}")
+    if room.get("activity_id") not in ACT_NAMES:
+        problems.append(f"activity id {room.get('activity_id')!r}")
+    if room.get("nook_id") not in NOOK_NAMES:
+        problems.append(f"spot id {room.get('nook_id')!r}")
+    if problems:
+        return False, "Unexpected game data (" + ", ".join(problems) + ") — the game build may have changed."
+    return True, ""
+
+
+def merge_discovered_ids(existing: Sequence[int], additions: Sequence[int]) -> List[int]:
+    """Order-preserving, de-duplicated merge of discovered spirit ids."""
+    out: List[int] = []
+    seen = set()
+    for sid in list(existing) + list(additions):
+        if sid not in seen:
+            seen.add(sid)
+            out.append(sid)
+    return out
+
+
+def merge_friendships(existing: Dict[int, int], updates: Dict[int, int]) -> Dict[int, int]:
+    merged = dict(existing)
+    merged.update(updates)
+    return merged
 
 
 TOD_NAMES: Dict[int, str] = {0: "Morning", 1: "Day", 2: "Dusk", 3: "Night"}
@@ -255,6 +454,128 @@ SOUND_DISPLAY_NAMES: Dict[str, str] = {
 }
 
 
+# --- Game Memory Layout Constants (Spirit City: Lofi Sessions / UE 5.7.3) ---
+# Every hardcoded offset lives here so a game patch only needs one table updated.
+SIM_OFF_HUD = 0x540
+SIM_OFF_LOCATION_MGR = 0x558
+SIM_OFF_ACTIVE_COMPANION_MGR = 0x570
+LOCATION_MGR_OFF_STATE = 0x2C0  # u8 location, u8 nook/spot, u8 activity (consecutive)
+TOD_MGR_OFF_CURRENT = 0x2D0  # fallback if the reflected property is missing
+HUD_OFF_SOUNDSCAPE_EDITOR = 0x408
+SOUNDSCAPE_EDITOR_OFF_ENTRIES = 0x350
+SOUNDSCAPE_ENTRY_STRIDE = 32
+SOUNDSCAPE_VOLUME_OFFSET = 16
+ACTIVE_COMPANION_MGR_OFF_EQ_INDEX = 0x3B8
+SPIRIT_ENTRY_STRIDE = 496
+SPIRIT_COND_OFFSET = 0x100
+SPIRIT_COND_FIELDS: Dict[str, int] = {
+    "locs": 0x00,
+    "rel_locs": 0x10,
+    "tods": 0x20,
+    "acts": 0x30,
+    "sounds": 0x40,
+    "equipped": 0x50,
+    "wearing": 0x70,
+}
+SPIRIT_COND_MINUTES_OFFSET = 0x80
+SPIRIT_ID_RANGES: Tuple[Tuple[int, int, str], ...] = (
+    (1, 25, "Bedroom"),
+    (102, 113, "Kitchen"),
+    (201, 211, "Train"),
+    (301, 313, "Garden"),
+    (401, 413, "Library"),
+)
+SPIRIT_SPECIAL_BEDROOM_IDS = (901, 902)
+
+# --- Spiritdex GVAS Save File Framing ---
+SPIRITDEX_DISC_TAG = b"\x16\x00\x00\x00Spirit IDs discovered\x00"
+SPIRITDEX_FRIEND_TAG = b"\x1f\x00\x00\x00Spirit IDs to Friendship score\x00"
+SPIRITDEX_TERMINATOR = b"\x05\x00\x00\x00None\x00\x00\x00\x00\x00"
+SPIRITDEX_MAX_ENTRIES = 10000
+_SPIRITDEX_DISC_DATA_OFFSET = 68  # name tag + ArrayProperty framing + IntProperty framing
+_SPIRITDEX_FRIEND_DATA_OFFSET = 95  # name tag + MapProperty + two IntProperty framings
+
+
+def parse_spiritdex_bytes(data: bytes) -> Tuple[List[int], Dict[int, int], bytes]:
+    """Parse the Spiritdex GVAS markers. Returns (discovered, friendships, tail).
+
+    Raises ValueError on any malformed/truncated input so callers never overwrite
+    a save file they could not fully parse.
+    """
+    idx_disc = data.find(SPIRITDEX_DISC_TAG)
+    idx_friend = data.find(SPIRITDEX_FRIEND_TAG)
+    if idx_disc < 0 or idx_friend < 0 or idx_friend < idx_disc:
+        raise ValueError("Spiritdex save markers not found")
+
+    pos = idx_disc + _SPIRITDEX_DISC_DATA_OFFSET
+    if pos + 9 > len(data):
+        raise ValueError("Truncated discovered-IDs array header")
+    count = struct.unpack_from("<I", data, pos + 5)[0]
+    if count > SPIRITDEX_MAX_ENTRIES:
+        raise ValueError(f"Implausible discovered-IDs count: {count}")
+    start = pos + 9
+    end = start + count * 4
+    if end > len(data):
+        raise ValueError("Truncated discovered-IDs array")
+    disc_ids = list(struct.unpack_from(f"<{count}i", data, start)) if count else []
+
+    pos = idx_friend + _SPIRITDEX_FRIEND_DATA_OFFSET
+    if pos + 13 > len(data):
+        raise ValueError("Truncated friendship-map header")
+    count = struct.unpack_from("<I", data, pos + 9)[0]
+    if count > SPIRITDEX_MAX_ENTRIES:
+        raise ValueError(f"Implausible friendship-map count: {count}")
+    entries_start = pos + 13
+    entries_end = entries_start + count * 8
+    if entries_end > len(data):
+        raise ValueError("Truncated friendship map")
+    friendships: Dict[int, int] = {}
+    for i in range(count):
+        k, v = struct.unpack_from("<ii", data, entries_start + i * 8)
+        friendships[k] = v
+
+    tail = data[entries_end:]
+    if SPIRITDEX_TERMINATOR not in tail:
+        raise ValueError("Spiritdex save terminator missing")
+    return disc_ids, friendships, tail
+
+
+def rewrite_spiritdex_bytes(
+    data: bytes, discovered_ids: Sequence[int], friendship_map: Dict[int, int]
+) -> bytes:
+    """Rewrite the discovered/friendship markers, preserving prefix and tail framing."""
+    _, _, tail = parse_spiritdex_bytes(data)  # validates the existing framing first
+    idx_disc = data.find(SPIRITDEX_DISC_TAG)
+    prefix = data[:idx_disc]
+
+    if len(discovered_ids) > SPIRITDEX_MAX_ENTRIES or len(friendship_map) > SPIRITDEX_MAX_ENTRIES:
+        raise ValueError("Spiritdex entry limit exceeded")
+
+    p_disc = bytearray()
+    p_disc += SPIRITDEX_DISC_TAG
+    p_disc += b"\x0e\x00\x00\x00ArrayProperty\x00"
+    p_disc += b"\x01\x00\x00\x00"
+    p_disc += b"\x0c\x00\x00\x00IntProperty\x00"
+    p_disc += b"\x00\x00\x00\x00"
+    num_disc = len(discovered_ids)
+    p_disc += struct.pack("<IBI", 4 + num_disc * 4, 0, num_disc)
+    for sid in discovered_ids:
+        p_disc += struct.pack("<i", int(sid))
+
+    p_friend = bytearray()
+    p_friend += SPIRITDEX_FRIEND_TAG
+    p_friend += b"\x0c\x00\x00\x00MapProperty\x00"
+    p_friend += b"\x02\x00\x00\x00"
+    p_friend += b"\x0c\x00\x00\x00IntProperty\x00\x00\x00\x00\x00"
+    p_friend += b"\x0c\x00\x00\x00IntProperty\x00\x00\x00\x00\x00"
+    num_friend = len(friendship_map)
+    p_friend += struct.pack("<IBII", 4 + 4 + num_friend * 8, 0, 0, num_friend)
+    for sid, score in friendship_map.items():
+        p_friend += struct.pack("<ii", int(sid), int(score))
+
+    return bytes(prefix) + bytes(p_disc) + bytes(p_friend) + tail
+
+
 @dataclass
 class SpiritInfo:
     spirit_id: int
@@ -316,6 +637,122 @@ class GameSnapshot:
     last_mult_xp: int = 0
 
 
+def decode_spirit_condition_headers(buf: bytes, entry_off: int = 0) -> Dict[str, Any]:
+    """Decode all TArray headers + minutes from an already-read spirit entry buffer."""
+    out: Dict[str, Any] = {}
+    for key, sub in SPIRIT_COND_FIELDS.items():
+        out[key] = decode_tarray_hdr(buf, entry_off + SPIRIT_COND_OFFSET + sub)
+    mins_off = entry_off + SPIRIT_COND_OFFSET + SPIRIT_COND_MINUTES_OFFSET
+    if mins_off + 4 <= len(buf):
+        out["minutes"] = struct.unpack_from("<i", buf, mins_off)[0]
+    else:
+        out["minutes"] = 0
+    return out
+
+
+def build_clues_summary(
+    category: str,
+    tods: Sequence[int],
+    rel_locs: Sequence[int],
+    acts: Sequence[int],
+    sounds: Sequence[str],
+    equipped_names: Sequence[str],
+    wearing: Sequence[str],
+    minutes: int,
+) -> str:
+    tod_str = "/".join(TOD_NAMES.get(t, f"TOD {t}") for t in tods) if tods else "Any Time"
+    nook_str = "/".join(NOOK_NAMES.get(n, f"Spot {n}") for n in rel_locs) if rel_locs else "Any Spot"
+    act_str = "/".join(ACT_NAMES.get(a, f"Act {a}") for a in acts) if acts else "Any Activity"
+    snd_str = "/".join(SOUND_DISPLAY_NAMES.get(s, s) for s in sounds) if sounds else "Any Audio"
+    dur_str = f"{minutes}m" if minutes > 0 else "Instant"
+    parts = [category, tod_str, nook_str, act_str, snd_str]
+    if equipped_names:
+        parts.append(f"Equip: {'/'.join(equipped_names)}")
+    if wearing:
+        parts.append(f"Decor: {'/'.join(wearing)}")
+    parts.append(f"({dur_str})")
+    return " | ".join(parts)
+
+
+def update_spirit_dynamic(
+    static_spirits: Sequence[SpiritInfo],
+    discovered: set,
+    luring: set,
+    friendships: Dict[int, Tuple[int, Optional[int]]],
+) -> List[SpiritInfo]:
+    """Merge live discovered/luring/friendship state into cached static SpiritInfo records."""
+    out: List[SpiritInfo] = []
+    for sp in static_spirits:
+        fval, faddr = friendships.get(sp.spirit_id, (None, None))
+        out.append(
+            replace(
+                sp,
+                discovered=sp.spirit_id in discovered,
+                luring=sp.spirit_id in luring,
+                friendship=fval,
+                friendship_elem_addr=faddr,
+            )
+        )
+    return out
+
+
+def evaluate_spirit_match(
+    s: SpiritInfo, room: Optional[Dict[str, Any]], name_lookup: Callable[[int], str]
+) -> Tuple[bool, str]:
+    """Compare a companion's luring conditions against live room state."""
+    if not room:
+        return False, "Not connected to game"
+    missing: List[str] = []
+
+    if not location_condition_met(s.required_locs, room.get("location_id", 0)):
+        expected = "/".join(LOC_NAMES.get(l, str(l)) for l in s.required_locs)
+        missing.append(f"Move to Room: {expected} (current: {room.get('location_name', '?')})")
+    if s.required_rel_locs and room.get("nook_id") not in s.required_rel_locs:
+        expected = "/".join(NOOK_NAMES.get(n, str(n)) for n in s.required_rel_locs)
+        missing.append(f"Move to Spot: {expected} (current: {room.get('nook_name', '?')})")
+    if s.required_tods and room.get("time_of_day_id") not in s.required_tods:
+        expected = "/".join(TOD_NAMES.get(t, str(t)) for t in s.required_tods)
+        missing.append(f"Change Time of Day to {expected} (current: {room.get('time_of_day_name', '?')})")
+    if s.required_acts and room.get("activity_id") not in s.required_acts:
+        expected = "/".join(ACT_NAMES.get(a, str(a)) for a in s.required_acts)
+        missing.append(f"Change Activity to {expected} (current: {room.get('activity_name', '?')})")
+
+    active_sounds = room.get("active_sounds", [])
+    if s.required_sounds:
+        active_lower = {str(a).strip().lower() for a in active_sounds}
+        missing_sounds = [
+            snd for snd in s.required_sounds if (snd or "").strip().lower() not in active_lower
+        ]
+        if missing_sounds:
+            snd_list = ", ".join(f"'{SOUND_DISPLAY_NAMES.get(snd, snd)}'" for snd in missing_sounds)
+            missing.append(f"Turn ON Soundscape: {snd_list}")
+
+    if s.required_equipped_spirits:
+        curr_equip = (room.get("equipped_companion") or "").strip().lower()
+        req_names = [name_lookup(sid) for sid in s.required_equipped_spirits]
+        if not curr_equip or not any(req.strip().lower() == curr_equip for req in req_names):
+            missing.append(
+                f"Equip Companion: {' or '.join(req_names)} "
+                f"(current: {room.get('equipped_companion') or 'None'})"
+            )
+
+    decor_note = ""
+    if s.required_wearing:
+        current_wearing = room.get("wearing")
+        if isinstance(current_wearing, (list, tuple, set)):
+            cur_lower = {str(x).strip().lower() for x in current_wearing}
+            missing_decor = [w for w in s.required_wearing if w.strip().lower() not in cur_lower]
+            if missing_decor:
+                missing.append(f"Equip Background / Room Decor: {', '.join(missing_decor)}")
+        else:
+            # We cannot read the active decor list yet: report it as a note, never a false miss.
+            decor_note = f"\nℹ️ Decor requirement (verify in-game): {', '.join(s.required_wearing)}"
+
+    if not missing:
+        return True, "✅ All Room & Audio Conditions MATCH! Companion can be lured right now!" + decor_note
+    return False, "⚠️ Missing Conditions:\n• " + "\n• ".join(missing) + decor_note
+
+
 class SpiritCityEngine:
     """Manages process attachment, UE5 reflection, and live hooks/commands."""
 
@@ -338,9 +775,12 @@ class SpiritCityEngine:
     OFF_FN_PROCESS_EVENT = 0x58 # uint64
     OFF_RETURN_ADDR = 0x60      # uint64
     OFF_CMD_STATE = 0x68        # uint32 (0=idle, 1=pending, 2=running)
+    OFF_HEARTBEAT = 0x6C        # uint32 deadman switch: decremented per PLSF call
     OFF_CMD_OBJ = 0x70          # uint64
     OFF_CMD_FN = 0x78           # uint64
     OFF_CMD_PARMS = 0x80        # 512 bytes (up to 0x280)
+
+    HEARTBEAT_TICKS = 20_000_000  # refreshed every poll; 0 disables all intercepts
 
     ORIG_PLSF_BYTES = bytes.fromhex("48895c2420")
 
@@ -348,6 +788,7 @@ class SpiritCityEngine:
         self.handle: Optional[int] = None
         self.pid: int = 0
         self.base: int = 0
+        self.exe_version: str = ""
         self._cmd_lock = threading.Lock()
 
         # Resolved engine addresses
@@ -366,12 +807,21 @@ class SpiritCityEngine:
         self._blocks: List[bytes] = []
         self._fname_cache: Dict[int, str] = {}
         self._prop_cache: Dict[Tuple[int, str], int] = {}
+        self._fallback_cache: Dict[Tuple[int, str], int] = {}
         self._fn_cache: Dict[Tuple[int, str], int] = {}
         self._cls_cache: Dict[int, int] = {}
         self._cached_world: int = 0
         self._cached_objs: Dict[str, int] = {}
         self._level_curve: List[Tuple[int, int]] = []
         self._fn_set_visibility: int = 0
+
+        # Spirit static metadata cache + save-file cache
+        self._spirit_static_sim: int = 0
+        self._spirit_static: List[SpiritInfo] = []
+        self._spiritdex_cache_key: Tuple[str, int, int] = ("", 0, 0)
+        self._spiritdex_cache: Optional[Tuple[List[int], Dict[int, int]]] = None
+        self._spiritdex_backed_up: bool = False
+        self.last_save_error: str = ""
 
     # --- Low-level Memory Helpers ---
     def is_alive(self) -> bool:
@@ -480,6 +930,12 @@ class SpiritCityEngine:
         self.handle = h
         self.pid = pid
         self.base = int(hmods[0])
+        try:
+            mod_path = ctypes.create_unicode_buffer(1024)
+            if psapi.GetModuleFileNameExW(h, hmods[0], mod_path, 1024):
+                self.exe_version = read_file_version(mod_path.value)
+        except Exception:
+            self.exe_version = ""
 
         try:
             text_va, text_vs = self._parse_text_section()
@@ -535,21 +991,30 @@ class SpiritCityEngine:
                     self._uninstall_hook()
                 except Exception:
                     pass
+            if self.cave_addr:
+                try:
+                    k32.VirtualFreeEx(self.handle, ctypes.c_void_p(self.cave_addr), 0, MEM_RELEASE)
+                except Exception:
+                    pass
             k32.CloseHandle(self.handle)
         self.handle = None
         self.pid = 0
         self.base = 0
+        self.exe_version = ""
         self.cave_addr = 0
         self.hook_installed = False
         self._blocks.clear()
         self._fname_cache.clear()
         self._prop_cache.clear()
+        self._fallback_cache.clear()
         self._fn_cache.clear()
         self._cls_cache.clear()
         self._cached_world = 0
         self._cached_objs.clear()
         self._level_curve.clear()
         self._fn_set_visibility = 0
+        self._spirit_static_sim = 0
+        self._spirit_static = []
 
     # --- UE5 Reflection Helpers ---
     def _load_fname_pool(self) -> None:
@@ -645,10 +1110,25 @@ class SpiritCityEngine:
             cur = self.read_q(cur + 0x40)
         raise KeyError(f"Function '{func_name}' not found on class 0x{cls_ptr:X}")
 
-    def _read_props(self, obj: int, specs: Sequence[Tuple[str, str]]) -> Tuple[Any, ...]:
-        """Batch-read reflected properties from one UObject in a single RPM when close."""
+    def _prop_or_fallback(self, obj: int, prop_name: str, fallback_off: int) -> int:
+        """Prefer a reflected property offset, falling back to a verified constant."""
         cls_ptr = self._obj_cls(obj)
-        resolved = [(self.get_prop_offset(cls_ptr, name), "<" + fmt) for name, fmt in specs]
+        key = (cls_ptr, prop_name)
+        cached = self._fallback_cache.get(key)
+        if cached is not None:
+            return cached
+        try:
+            off = self.get_prop_offset(cls_ptr, prop_name)
+        except KeyError:
+            off = fallback_off
+        self._fallback_cache[key] = off
+        return off
+
+    def _read_offsets(self, obj: int, specs: Sequence[Tuple[int, str]]) -> Tuple[Any, ...]:
+        """Batch-read raw (offset, fmt) fields from one object in a single RPM when close."""
+        if not specs:
+            return ()
+        resolved = [(off, "<" + fmt) for off, fmt in specs]
         lo = min(off for off, _ in resolved)
         hi = max(off + struct.calcsize(fmt) for off, fmt in resolved)
         if hi - lo <= 4096:
@@ -656,6 +1136,12 @@ class SpiritCityEngine:
             if buf and len(buf) == hi - lo:
                 return tuple(struct.unpack_from(fmt, buf, off - lo)[0] for off, fmt in resolved)
         return tuple(self._read_fmt(obj + off, fmt, 0) for off, fmt in resolved)
+
+    def _read_props(self, obj: int, specs: Sequence[Tuple[str, str]]) -> Tuple[Any, ...]:
+        """Batch-read reflected properties from one UObject in a single RPM when close."""
+        cls_ptr = self._obj_cls(obj)
+        resolved = [(self.get_prop_offset(cls_ptr, name), fmt) for name, fmt in specs]
+        return self._read_offsets(obj, resolved)
 
     def _write_prop(self, obj: int, prop_name: str, fmt: str, val: Any) -> bool:
         off = self.get_prop_offset(self._obj_cls(obj), prop_name)
@@ -678,6 +1164,9 @@ class SpiritCityEngine:
             self._cached_world = w
             self._cached_objs.clear()
             self._cls_cache.clear()
+            self._fallback_cache.clear()
+            self._spirit_static_sim = 0
+            self._spirit_static = []
         return w
 
     def _cached_ptr(self, key: str, resolver) -> int:
@@ -768,35 +1257,26 @@ class SpiritCityEngine:
                     return int(p)
         raise RuntimeError("Failed to allocate RWX cave within +/-2GB of target.")
 
-    def _install_hook(self) -> None:
-        cur_bytes = self.rpm(self.plsf_addr, 5)
-        if cur_bytes != self.ORIG_PLSF_BYTES:
-            if cur_bytes and cur_bytes[0] == 0xE9:
-                # Recover cleanly if a previous session crashed before detaching
-                self._patch_code(self.plsf_addr, self.ORIG_PLSF_BYTES)
-                time.sleep(0.05)
-            else:
-                raise RuntimeError(
-                    f"Unexpected prologue bytes at ProcessLocalScriptFunction: {cur_bytes.hex() if cur_bytes else None}"
-                )
+    def build_hook_code(
+        self,
+        cave: int,
+        fn_add_xp: int,
+        fn_add_cr: int,
+        fn_deb_cr: int,
+        fn_can_buy: int,
+        fn_start_lure: int,
+    ) -> Tuple[bytes, bytes]:
+        """Assemble the cave data block and x64 hook code for *cave*.
 
-        pc = self.get_pc()
-        sim = self.get_sim()
-        pc_cls = self._obj_cls(pc)
-        sim_cls = self._obj_cls(sim)
-
-        fn_add_xp = self.get_func(pc_cls, "Add XP")
-        fn_add_cr = self.get_func(pc_cls, "Add Spirit Credits")
-        fn_deb_cr = self.get_func(pc_cls, "Debit Spirit Credits")
-        fn_can_buy = self.get_func(pc_cls, "Check if can buy item")
-        fn_start_lure = self.get_func(sim_cls, "StartSpiritLuringTimer")
-
-        cave = self._alloc_near(self.plsf_addr, 4096)
+        Returns (data_block, code). The control block is 0x300 bytes and the
+        code starts at cave + 0x300. Kept free of process I/O so it can be
+        unit-tested offline.
+        """
         data_block = bytearray(0x300)
         struct.pack_into("<ffIIIIfI", data_block, 0x00, 1.0, 1.0, 1, 0, 0, 0, 0.05, 0)
         struct.pack_into("<QQQQQ", data_block, 0x20, fn_add_xp, fn_add_cr, fn_deb_cr, fn_can_buy, fn_start_lure)
         struct.pack_into("<QiiQQ", data_block, 0x48, 0, 0, 0, self.pe_addr, self.plsf_addr + 5)
-        self.wpm(cave, bytes(data_block))
+        struct.pack_into("<I", data_block, self.OFF_HEARTBEAT, self.HEARTBEAT_TICKS)
 
         code_base = cave + 0x300
         buf = bytearray()
@@ -822,6 +1302,14 @@ class SpiritCityEngine:
             emit(b"\xe9")
             fixups.append((len(buf), name, False))
             emit(b"\x00\x00\x00\x00")
+
+        # 0) Deadman switch: if the trainer stops refreshing the heartbeat, pass through untouched
+        emit(b"\x8b\x05")  # mov eax, [rip+OFF_HEARTBEAT]
+        rip_data(self.OFF_HEARTBEAT)
+        emit(b"\x85\xc0")  # test eax, eax
+        jcc32(b"\x0f\x84", "orig")  # jz orig
+        emit(b"\xff\x0d")  # dec dword [rip+OFF_HEARTBEAT]
+        rip_data(self.OFF_HEARTBEAT)
 
         # Entry: rcx=Context, rdx=Stack, r8=Result
         emit(b"\x4c\x8b\x4a\x10\x4c\x8b\x52\x28\x4d\x85\xd2")  # mov r9,[rdx+10]; mov r10,[rdx+28]; test r10,r10
@@ -934,7 +1422,36 @@ class SpiritCityEngine:
             else:
                 struct.pack_into("<i", buf, pos, labels[target] - (pos + 4))
 
-        self.wpm(code_base, bytes(buf))
+        return bytes(data_block), bytes(buf)
+
+    def _install_hook(self) -> None:
+        cur_bytes = self.rpm(self.plsf_addr, 5)
+        prologue_state = check_prologue_bytes(cur_bytes, self.ORIG_PLSF_BYTES)
+        if prologue_state == "recover":
+            # Recover cleanly if a previous session crashed before detaching
+            self._patch_code(self.plsf_addr, self.ORIG_PLSF_BYTES)
+            time.sleep(0.05)
+        elif prologue_state != "ok":
+            raise RuntimeError(
+                f"Unexpected prologue bytes at ProcessLocalScriptFunction: {cur_bytes.hex() if cur_bytes else None}"
+            )
+
+        pc = self.get_pc()
+        sim = self.get_sim()
+        pc_cls = self._obj_cls(pc)
+        sim_cls = self._obj_cls(sim)
+
+        fn_add_xp = self.get_func(pc_cls, "Add XP")
+        fn_add_cr = self.get_func(pc_cls, "Add Spirit Credits")
+        fn_deb_cr = self.get_func(pc_cls, "Debit Spirit Credits")
+        fn_can_buy = self.get_func(pc_cls, "Check if can buy item")
+        fn_start_lure = self.get_func(sim_cls, "StartSpiritLuringTimer")
+
+        cave = self._alloc_near(self.plsf_addr, 4096)
+        data_block, code = self.build_hook_code(cave, fn_add_xp, fn_add_cr, fn_deb_cr, fn_can_buy, fn_start_lure)
+        code_base = cave + 0x300
+        self.wpm(cave, data_block)
+        self.wpm(code_base, code)
         self._patch_code(self.plsf_addr, b"\xe9" + struct.pack("<i", code_base - (self.plsf_addr + 5)))
 
         self.cave_addr = cave
@@ -946,7 +1463,29 @@ class SpiritCityEngine:
         self._patch_code(self.plsf_addr, self.ORIG_PLSF_BYTES)
         self.hook_installed = False
 
+    def keep_alive(self) -> None:
+        """Refresh the hook deadman switch; called on every engine poll."""
+        if self.cave_addr:
+            self._write_fmt(self.cave_addr + self.OFF_HEARTBEAT, "I", self.HEARTBEAT_TICKS)
+
     # --- Game-Thread UFunction Execution ---
+    def _wait_cmd_state(self, target: int, timeout_s: float) -> Tuple[bool, int]:
+        addr = self.cave_addr + self.OFF_CMD_STATE
+        deadline = time.perf_counter() + max(0.0, timeout_s)
+        spin_until = time.perf_counter() + 0.003
+        last = -1
+        while True:
+            last = self.read_u(addr)
+            if last == target:
+                return True, last
+            now = time.perf_counter()
+            if now >= deadline:
+                return False, last
+            if now >= spin_until:
+                time.sleep(0.0005)
+            else:
+                time.sleep(0)  # yield the GIL/quantum while waiting for the game thread
+
     def call_ufunction(self, obj_ptr: int, fn_ptr: int, parms: bytes = b"", timeout_s: float = 1.5) -> bytes:
         if not self.hook_installed or not self.cave_addr:
             raise RuntimeError("Hook not installed.")
@@ -954,18 +1493,23 @@ class SpiritCityEngine:
             raise RuntimeError("Invalid target object or UFunction pointer.")
 
         with self._cmd_lock:
+            ok, state = self._wait_cmd_state(0, min(timeout_s, 0.75))
+            if not ok:
+                raise TimeoutError(
+                    f"Previous game-thread call is still active (state={state}); refusing to overwrite it."
+                )
             self.wpm(self.cave_addr + self.OFF_CMD_PARMS, parms.ljust(512, b"\x00")[:512])
             self._write_fmt(self.cave_addr + self.OFF_CMD_OBJ, "QQ", obj_ptr, fn_ptr)
             self._write_fmt(self.cave_addr + self.OFF_CMD_STATE, "I", 1)
 
-            deadline = time.monotonic() + timeout_s
-            while time.monotonic() < deadline:
-                if self.read_u(self.cave_addr + self.OFF_CMD_STATE) == 0:
-                    return self.rpm(self.cave_addr + self.OFF_CMD_PARMS, 512) or b""
-                time.sleep(0.01)
-
-            self._write_fmt(self.cave_addr + self.OFF_CMD_STATE, "I", 0)
-            raise TimeoutError("Game-thread UFunction call timed out (is the game frozen or minimized?).")
+            ok, state = self._wait_cmd_state(0, timeout_s)
+            if not ok:
+                # Never reset the state here: the hook may already be executing (state 2).
+                # Leaving it intact lets the game thread drain it instead of clobbering a later command.
+                raise TimeoutError(
+                    f"Game-thread UFunction call timed out (state={state}; is the game frozen or minimized?)."
+                )
+            return self.rpm(self.cave_addr + self.OFF_CMD_PARMS, 512) or b""
 
     def _call_bypassing_flag(self, obj: int, fn_name: str, parms: bytes, flag_off: int, bypass: bool) -> None:
         fn = self.get_func(self._obj_cls(obj), fn_name)
@@ -1004,33 +1548,10 @@ class SpiritCityEngine:
 
     # --- Progression Helpers ---
     def _calc_level_progress(self, total_xp: int, current_lvl: int) -> Tuple[float, int, int]:
-        if not self._level_curve:
-            return 0.0, 0, 0
-        cur_thresh = next_thresh = 0
-        for lvl, xp_val in self._level_curve:
-            if lvl <= current_lvl:
-                cur_thresh = xp_val
-            if lvl >= current_lvl + 1:
-                next_thresh = xp_val
-                break
-        if next_thresh <= cur_thresh:
-            return 1.0, 0, next_thresh
-        span = next_thresh - cur_thresh
-        done = max(0, total_xp - cur_thresh)
-        return min(1.0, done / span), max(0, next_thresh - total_xp), next_thresh
+        return calc_level_progress(self._level_curve, total_xp, current_lvl)
 
     def _xp_for_level(self, target_lvl: int) -> Optional[int]:
-        if not self._level_curve:
-            return None
-        prev_l, prev_x = self._level_curve[0]
-        if target_lvl <= prev_l:
-            return prev_x
-        for lvl, xp_val in self._level_curve[1:]:
-            if lvl >= target_lvl:
-                ratio = (target_lvl - prev_l) / max(1, lvl - prev_l)
-                return int(round(prev_x + ratio * (xp_val - prev_x)))
-            prev_l, prev_x = lvl, xp_val
-        return self._level_curve[-1][1]
+        return xp_for_level(self._level_curve, target_lvl)
 
     def add_xp(self, amount: int, notify: bool = True, bypass_multiplier: bool = False) -> None:
         if pc := self.get_pc():
@@ -1168,128 +1689,119 @@ class SpiritCityEngine:
     def _get_spiritdex_sav_path() -> str:
         return os.path.expandvars(r"%LOCALAPPDATA%\SpiritCity\Saved\SaveGames\SCLS_Spiritdex.sav")
 
-    def _read_spiritdex_file(self) -> Tuple[List[int], Dict[int, int]]:
+    def _load_spiritdex(self) -> Tuple[bool, List[int], Dict[int, int], str]:
+        """Return (ok, discovered_ids, friendships, error), cached by path/mtime/size."""
         path = self._get_spiritdex_sav_path()
-        if not os.path.isfile(path):
-            return [], {}
+        try:
+            st = os.stat(path)
+        except OSError:
+            return False, [], {}, "Spiritdex save file not found."
+        key = (path, st.st_mtime_ns, st.st_size)
+        if self._spiritdex_cache is not None and self._spiritdex_cache_key == key:
+            ids, fmap = self._spiritdex_cache
+            return True, list(ids), dict(fmap), ""
         try:
             with open(path, "rb") as f:
                 data = f.read()
+            ids, fmap, _ = parse_spiritdex_bytes(data)
+        except Exception as exc:
+            self._spiritdex_cache = None
+            return False, [], {}, f"Spiritdex save parse failed: {exc}"
+        self._spiritdex_cache_key = key
+        self._spiritdex_cache = (list(ids), dict(fmap))
+        return True, ids, fmap, ""
 
-            disc_ids: List[int] = []
-            tag_disc = b"\x16\x00\x00\x00Spirit IDs discovered\x00"
-            idx_disc = data.find(tag_disc)
-            if idx_disc != -1:
-                # 26 (name) + 18 (ArrayProperty) + 4 (01 00 00 00) + 16 (IntProperty) + 4 (index) = 68
-                pos = idx_disc + 68
-                count = struct.unpack_from("<I", data, pos + 5)[0]
-                disc_ids = list(struct.unpack(f"<{count}i", data[pos + 9 : pos + 9 + count * 4]))
+    def _read_spiritdex_file(self) -> Tuple[List[int], Dict[int, int]]:
+        ok, ids, fmap, _ = self._load_spiritdex()
+        return (ids, fmap) if ok else ([], {})
 
-            friendships: Dict[int, int] = {}
-            tag_friend = b"\x1f\x00\x00\x00Spirit IDs to Friendship score\x00"
-            idx_friend = data.find(tag_friend)
-            if idx_friend != -1:
-                # 35 (name) + 16 (MapProperty) + 4 (02) + 20 (IntProperty+trailer) + 20 (IntProperty+trailer) = 95
-                pos = idx_friend + 95
-                count = struct.unpack_from("<I", data, pos + 9)[0]
-                for i in range(count):
-                    k, v = struct.unpack_from("<ii", data, pos + 13 + i * 8)
-                    friendships[k] = v
-
-            return disc_ids, friendships
+    def _ensure_spiritdex_backup(self, path: str) -> None:
+        if self._spiritdex_backed_up or not os.path.isfile(path):
+            return
+        try:
+            stamp = time.strftime("%Y%m%d_%H%M%S")
+            shutil.copy2(path, f"{path}.trainer_backup_{stamp}")
         except Exception:
-            return [], {}
+            pass
+        self._spiritdex_backed_up = True
 
     def _save_spiritdex_file(self, discovered_ids: List[int], friendship_map: Dict[int, int]) -> bool:
         path = self._get_spiritdex_sav_path()
+        self.last_save_error = ""
         if not os.path.isfile(path):
+            self.last_save_error = "Spiritdex save file not found."
             return False
+        tmp_path = f"{path}.tmp.{os.getpid()}"
         try:
             with open(path, "rb") as f:
                 data = f.read()
-
-            tag_disc = b"\x16\x00\x00\x00Spirit IDs discovered\x00"
-            idx_disc = data.find(tag_disc)
-            if idx_disc == -1:
-                return False
-
-            prefix = data[:idx_disc]
-
-            # 1. Spirit IDs discovered
-            p_disc = bytearray()
-            p_disc += b"\x16\x00\x00\x00Spirit IDs discovered\x00"
-            p_disc += b"\x0e\x00\x00\x00ArrayProperty\x00"
-            p_disc += b"\x01\x00\x00\x00"
-            p_disc += b"\x0c\x00\x00\x00IntProperty\x00"
-            p_disc += b"\x00\x00\x00\x00"
-
-            num_disc = len(discovered_ids)
-            tag_size_disc = 4 + num_disc * 4
-            p_disc += struct.pack("<IBI", tag_size_disc, 0, num_disc)
-            for sid in discovered_ids:
-                p_disc += struct.pack("<i", sid)
-
-            # 2. Spirit IDs to Friendship score
-            p_friend = bytearray()
-            p_friend += b"\x1f\x00\x00\x00Spirit IDs to Friendship score\x00"
-            p_friend += b"\x0c\x00\x00\x00MapProperty\x00"
-            p_friend += b"\x02\x00\x00\x00"
-            p_friend += b"\x0c\x00\x00\x00IntProperty\x00\x00\x00\x00\x00"
-            p_friend += b"\x0c\x00\x00\x00IntProperty\x00\x00\x00\x00\x00"
-
-            num_friend = len(friendship_map)
-            tag_size_friend = 4 + 4 + num_friend * 8
-            p_friend += struct.pack("<IBII", tag_size_friend, 0, 0, num_friend)
-            for sid, score in friendship_map.items():
-                p_friend += struct.pack("<ii", sid, score)
-
-            # 3. Terminator
-            terminator = b"\x05\x00\x00\x00None\x00\x00\x00\x00\x00"
-
-            new_data = bytes(prefix) + bytes(p_disc) + bytes(p_friend) + terminator
-            with open(path, "wb") as f:
+            new_data = rewrite_spiritdex_bytes(data, discovered_ids, friendship_map)
+            self._ensure_spiritdex_backup(path)
+            with open(tmp_path, "wb") as f:
                 f.write(new_data)
+            os.replace(tmp_path, path)
+            self._spiritdex_cache = None
+            self._spiritdex_cache_key = ("", 0, 0)
             return True
-        except Exception:
+        except Exception as exc:
+            self.last_save_error = f"Spiritdex save write aborted: {exc}"
+            try:
+                if os.path.exists(tmp_path):
+                    os.remove(tmp_path)
+            except OSError:
+                pass
             return False
 
     def get_room_state(self) -> Dict[str, Any]:
         sim = self.get_sim()
         if not sim:
             return {}
-        loc_mgr = self.read_q(sim + 0x558)
-        loc = self.read_b(loc_mgr + 0x2c0) if loc_mgr else 0
-        rel = self.read_b(loc_mgr + 0x2c1) if loc_mgr else 0
-        act = self.read_b(loc_mgr + 0x2c2) if loc_mgr else 0
+        # Batch the three nearby sim pointers: hud, location manager, active companion manager.
+        span = (SIM_OFF_ACTIVE_COMPANION_MGR - SIM_OFF_HUD) + 8
+        ptr_buf = self.rpm(sim + SIM_OFF_HUD, span)
+        if ptr_buf and len(ptr_buf) >= span:
+            hud = struct.unpack_from("<Q", ptr_buf, 0)[0]
+            loc_mgr = struct.unpack_from("<Q", ptr_buf, SIM_OFF_LOCATION_MGR - SIM_OFF_HUD)[0]
+            acm = struct.unpack_from("<Q", ptr_buf, SIM_OFF_ACTIVE_COMPANION_MGR - SIM_OFF_HUD)[0]
+        else:
+            hud = self.read_q(sim + SIM_OFF_HUD)
+            loc_mgr = self.read_q(sim + SIM_OFF_LOCATION_MGR)
+            acm = self.read_q(sim + SIM_OFF_ACTIVE_COMPANION_MGR)
 
-        tod_mgr = self.get_tod_mgr()
-        tod = self.read_b(tod_mgr + 0x2d0) if tod_mgr else 0
+        loc = rel = act = 0
+        if loc_mgr:
+            state_buf = self.rpm(loc_mgr + LOCATION_MGR_OFF_STATE, 3)
+            if state_buf and len(state_buf) == 3:
+                loc, rel, act = state_buf[0], state_buf[1], state_buf[2]
 
-        # Active soundscapes from UI_SoundscapeEditor
+        tod = 0
+        if tod_mgr := self.get_tod_mgr():
+            tod_off = self._prop_or_fallback(tod_mgr, "CurrentTimeOfDay", TOD_MGR_OFF_CURRENT)
+            tod = self.read_b(tod_mgr + tod_off)
+
         active_sounds: List[str] = []
-        hud = self.read_q(sim + 0x540)
         if hud:
-            editor = self.read_q(hud + 0x408)
+            editor = self.read_q(hud + HUD_OFF_SOUNDSCAPE_EDITOR)
             if editor:
-                arr_p, arr_n, _ = self._read_tarray_hdr(editor + 0x350)
+                arr_p, arr_n, _ = self._read_tarray_hdr(editor + SOUNDSCAPE_EDITOR_OFF_ENTRIES)
                 if arr_p and 0 < arr_n < 50:
                     for i in range(arr_n):
-                        elem = arr_p + i * 32
-                        p, l, _ = struct.unpack_from("<QII", self.rpm(elem, 16) or b"\x00" * 16, 0)
-                        vol = struct.unpack_from("<d", self.rpm(elem + 16, 8) or b"\x00" * 8, 0)[0]
+                        elem_buf = self.rpm(arr_p + i * SOUNDSCAPE_ENTRY_STRIDE, SOUNDSCAPE_ENTRY_STRIDE)
+                        if not elem_buf or len(elem_buf) < SOUNDSCAPE_ENTRY_STRIDE:
+                            continue
+                        p, length, _ = struct.unpack_from("<QII", elem_buf, 0)
+                        vol = struct.unpack_from("<d", elem_buf, SOUNDSCAPE_VOLUME_OFFSET)[0]
                         if vol > 0.001:
-                            sname = self._read_fstr_data(p, l)
+                            sname = self._read_fstr_data(p, length)
                             if sname:
                                 active_sounds.append(sname)
 
-        # Equipped companion
         equipped_companion = ""
-        acm = self.read_q(sim + 0x570)
         if acm:
-            r_idx = self.read_u(acm + 0x3b8)
+            r_idx = self.read_u(acm + ACTIVE_COMPANION_MGR_OFF_EQ_INDEX)
             equipped_companion = self.get_fname(r_idx)
 
-        return {
+        room: Dict[str, Any] = {
             "location_id": loc,
             "location_name": LOC_NAMES.get(loc, f"Loc {loc}"),
             "nook_id": rel,
@@ -1301,6 +1813,37 @@ class SpiritCityEngine:
             "active_sounds": active_sounds,
             "equipped_companion": equipped_companion,
         }
+        valid, warning = validate_room_state(room)
+        room["valid"] = valid
+        room["warning"] = warning
+        return room
+
+    def set_room_state(
+        self,
+        location_id: Optional[int] = None,
+        nook_id: Optional[int] = None,
+        activity_id: Optional[int] = None,
+    ) -> bool:
+        """Best-effort direct write of the room location/spot/activity bytes."""
+        sim = self.get_sim()
+        if not sim:
+            return False
+        loc_mgr = self.read_q(sim + SIM_OFF_LOCATION_MGR)
+        if not loc_mgr:
+            return False
+        state_buf = self.rpm(loc_mgr + LOCATION_MGR_OFF_STATE, 3)
+        vals = list(state_buf) if state_buf and len(state_buf) == 3 else [0, 0, 0]
+        changed = False
+        for idx, val in ((0, location_id), (1, nook_id), (2, activity_id)):
+            if val is not None and 0 <= int(val) <= 255:
+                vals[idx] = int(val)
+                changed = True
+        if not changed:
+            return False
+        ok = self.wpm(loc_mgr + LOCATION_MGR_OFF_STATE, bytes(vals))
+        if ok:
+            self.trigger_luring_check()
+        return ok
 
     def trigger_luring_check(self) -> None:
         """Forces the game to evaluate current room and audio conditions for luring."""
@@ -1324,239 +1867,217 @@ class SpiritCityEngine:
                 break
         return actual
 
-    def set_soundscape_active(self, sound_name: str, active: bool = True, volume: float = 0.5) -> bool:
+    def set_soundscape_active(
+        self, sound_name: str, active: bool = True, volume: float = 0.5, trigger_check: bool = True
+    ) -> bool:
         """Toggles a soundscape active state and volume directly in UI_SoundscapeEditor memory."""
         sim = self.get_sim()
         if not sim:
             return False
-        hud = self.read_q(sim + 0x540)
+        hud = self.read_q(sim + SIM_OFF_HUD)
         if not hud:
             return False
-        editor = self.read_q(hud + 0x408)
+        editor = self.read_q(hud + HUD_OFF_SOUNDSCAPE_EDITOR)
         if not editor:
             return False
-        arr_p, arr_n, _ = self._read_tarray_hdr(editor + 0x350)
+        arr_p, arr_n, _ = self._read_tarray_hdr(editor + SOUNDSCAPE_EDITOR_OFF_ENTRIES)
         if not arr_p or not (0 < arr_n < 50):
             return False
         target_vol = float(volume) if active else 0.0
         found = False
         for i in range(arr_n):
-            elem = arr_p + i * 32
-            p, l, _ = struct.unpack_from("<QII", self.rpm(elem, 16) or b"\x00" * 16, 0)
+            elem = arr_p + i * SOUNDSCAPE_ENTRY_STRIDE
+            elem_buf = self.rpm(elem, SOUNDSCAPE_ENTRY_STRIDE)
+            if not elem_buf or len(elem_buf) < SOUNDSCAPE_ENTRY_STRIDE:
+                continue
+            p, l, _ = struct.unpack_from("<QII", elem_buf, 0)
             sname = self._read_fstr_data(p, l)
-            if sname.lower() == sound_name.lower():
-                self.wpm(elem + 16, struct.pack("<d", target_vol))
+            if sound_names_equal(sname, sound_name):
+                self.wpm(elem + SOUNDSCAPE_VOLUME_OFFSET, struct.pack("<d", target_vol))
                 found = True
                 break
-        if found:
+        if found and trigger_check:
             self.trigger_luring_check()
         return found
+
+    def spirit_name(self, sid: int) -> str:
+        return self._spirit_name_cache.get(sid, f"ID #{sid}")
 
     def check_spirit_match(self, s: SpiritInfo, room: Optional[Dict[str, Any]] = None) -> Tuple[bool, str]:
         if room is None:
             room = self.get_room_state()
-        if not room:
-            return False, "Not connected to game"
-        missing = []
-        if s.required_locs and 4 not in s.required_locs and room["location_id"] not in s.required_locs:
-            expected = "/".join(LOC_NAMES.get(l, str(l)) for l in s.required_locs)
-            missing.append(f"Move to Room: {expected} (current: {room['location_name']})")
-        if s.required_rel_locs and room["nook_id"] not in s.required_rel_locs:
-            expected = "/".join(NOOK_NAMES.get(n, str(n)) for n in s.required_rel_locs)
-            missing.append(f"Move to Spot: {expected} (current: {room['nook_name']})")
-        if s.required_tods and room["time_of_day_id"] not in s.required_tods:
-            expected = "/".join(TOD_NAMES.get(t, str(t)) for t in s.required_tods)
-            missing.append(f"Change Time of Day to {expected} (current: {room['time_of_day_name']})")
-        if s.required_acts and room["activity_id"] not in s.required_acts:
-            expected = "/".join(ACT_NAMES.get(a, str(a)) for a in s.required_acts)
-            missing.append(f"Change Activity to {expected} (current: {room['activity_name']})")
+        return evaluate_spirit_match(s, room, self.spirit_name)
 
-        # Soundscape audio verification
-        active_sounds = room.get("active_sounds", [])
-        if s.required_sounds:
-            missing_sounds = [snd for snd in s.required_sounds if snd not in active_sounds]
-            if missing_sounds:
-                snd_list = ", ".join(f"'{SOUND_DISPLAY_NAMES.get(snd, snd)}'" for snd in missing_sounds)
-                missing.append(f"Turn ON Soundscape: {snd_list}")
+    def _read_int_set(self, sim: int, sim_cls: int, prop_name: str) -> set:
+        ptr, cnt, _ = self._read_tarray_hdr(sim + self.get_prop_offset(sim_cls, prop_name))
+        if not ptr or not (0 < cnt < 500):
+            return set()
+        raw = self.rpm(ptr, cnt * 4)
+        if not raw or len(raw) != cnt * 4:
+            return set()
+        return set(struct.unpack(f"<{cnt}i", raw))
 
-        # Equipped companion verification
-        if s.required_equipped_spirits:
-            curr_equip = (room.get("equipped_companion") or "").lower()
-            req_names = [self._spirit_name_cache.get(sid, f"ID #{sid}") for sid in s.required_equipped_spirits]
-            if not any(req.lower() == curr_equip for req in req_names):
-                missing.append(f"Equip Companion: {' or '.join(req_names)} (current: {room.get('equipped_companion') or 'None'})")
+    def _read_spirit_static(self, sim: int, sim_cls: int) -> List[SpiritInfo]:
+        """Read the immutable spirit metadata once per simulation-manager instance."""
+        ap, anum, _ = self._read_tarray_hdr(sim + self.get_prop_offset(sim_cls, "All Spirit Entries"))
+        out: List[SpiritInfo] = []
+        if not (ap and 0 < anum < 500):
+            return out
+        raw_entries = self.rpm(ap, anum * SPIRIT_ENTRY_STRIDE)
+        if not raw_entries or len(raw_entries) < anum * SPIRIT_ENTRY_STRIDE:
+            return out
 
-        # Customization / Background verification
-        if s.required_wearing:
-            missing.append(f"Equip Background / Room Decor: {', '.join(s.required_wearing)}")
+        # Pass 1: decode names + condition headers from the single already-read entry array.
+        decoded: List[Tuple[int, str, str, Dict[str, Any]]] = []
+        for i in range(anum):
+            entry_off = i * SPIRIT_ENTRY_STRIDE
+            str_ptr, str_len, _, sid, dn_idx = struct.unpack_from("<QIIiI", raw_entries, entry_off)
+            code = self._read_fstr_data(str_ptr, str_len)
+            dname = self.get_fname(dn_idx) or code
+            self._spirit_name_cache[sid] = dname
+            decoded.append((sid, code, dname, decode_spirit_condition_headers(raw_entries, entry_off)))
 
-        if not missing:
-            return True, "✅ All Room & Audio Conditions MATCH! Companion can be lured right now!"
-        return False, "⚠️ Missing Conditions:\n• " + "\n• ".join(missing)
+        def _u8(headers: Dict[str, Any], key: str) -> List[int]:
+            p, n, _ = headers[key]
+            if p and 0 < n < 64:
+                data = self.rpm(p, n)
+                return list(data) if data and len(data) == n else []
+            return []
+
+        def _rows(headers: Dict[str, Any], key: str) -> List[str]:
+            p, n, _ = headers[key]
+            rows: List[str] = []
+            if p and 0 < n < 50:
+                raw = self.rpm(p, n * 16) or b""
+                for j in range(min(n, len(raw) // 16)):
+                    _, r_idx, _ = struct.unpack_from("<QII", raw, j * 16)
+                    r_name = self.get_fname(r_idx)
+                    if r_name:
+                        rows.append(r_name)
+            return rows
+
+        def _i32(headers: Dict[str, Any], key: str) -> List[int]:
+            p, n, _ = headers[key]
+            if p and 0 < n < 50:
+                raw = self.rpm(p, n * 4) or b""
+                if len(raw) >= n * 4:
+                    return list(struct.unpack(f"<{n}i", raw[: n * 4]))
+            return []
+
+        # Pass 2: read condition payloads and build records now that all names are known.
+        for sid, code, dname, headers in decoded:
+            locs = _u8(headers, "locs")
+            rel_locs = _u8(headers, "rel_locs")
+            tods = _u8(headers, "tods")
+            acts = _u8(headers, "acts")
+            sounds = _rows(headers, "sounds")
+            eq_spirits = _i32(headers, "equipped")
+            wearing = _rows(headers, "wearing")
+            mins = int(headers["minutes"])
+            cat = classify_spirit_category(sid)
+            eq_names = [self.spirit_name(eid) for eid in eq_spirits]
+            clues = build_clues_summary(cat, tods, rel_locs, acts, sounds, eq_names, wearing, mins)
+
+            out.append(
+                SpiritInfo(
+                    spirit_id=sid,
+                    code_name=code,
+                    display_name=dname,
+                    discovered=False,
+                    luring=False,
+                    friendship=None,
+                    friendship_elem_addr=None,
+                    category=cat,
+                    required_tods=tods,
+                    required_locs=locs,
+                    required_rel_locs=rel_locs,
+                    required_acts=acts,
+                    required_sounds=sounds,
+                    required_equipped_spirits=eq_spirits,
+                    required_wearing=wearing,
+                    minutes=mins,
+                    clues_summary=clues,
+                )
+            )
+        out.sort(key=lambda s: s.spirit_id)
+        return out
 
     def get_spirits(self) -> List[SpiritInfo]:
         sim = self.get_sim()
         if not sim:
             return []
         sim_cls = self._obj_cls(sim)
+        discovered = self._read_int_set(sim, sim_cls, "Spirit IDs discovered")
+        luring = self._read_int_set(sim, sim_cls, "Spirit IDs luring")
 
-        def read_int_set(prop_name: str) -> set[int]:
-            ptr, cnt, _ = self._read_tarray_hdr(sim + self.get_prop_offset(sim_cls, prop_name))
-            if not ptr or not (0 < cnt < 500):
-                return set()
-            raw = self.rpm(ptr, cnt * 4)
-            return set(struct.unpack(f"<{cnt}i", raw)) if raw and len(raw) == cnt * 4 else set()
+        ok_sav, sav_disc, sav_friend, _ = self._load_spiritdex()
+        if ok_sav:
+            discovered.update(sav_disc)
 
-        discovered = read_int_set("Spirit IDs discovered")
-        luring = read_int_set("Spirit IDs luring")
-
-        # Also merge with discovered IDs from save file if any
-        sav_disc, sav_friend = self._read_spiritdex_file()
-        for sid in sav_disc:
-            discovered.add(sid)
-
-        fp, fnum, _ = self._read_tarray_hdr(sim + self.get_prop_offset(sim_cls, "Spirit IDs to Friendship score"))
         friendships: Dict[int, Tuple[int, Optional[int]]] = {}
+        fp, fnum, _ = self._read_tarray_hdr(sim + self.get_prop_offset(sim_cls, "Spirit IDs to Friendship score"))
         if fp and 0 < fnum < 500:
             raw_map = self.rpm(fp, fnum * 16) or b""
             for i in range(len(raw_map) // 16):
                 sid, val, _, _ = struct.unpack_from("<iiii", raw_map, i * 16)
                 friendships[sid] = (val, fp + i * 16 + 4)
+        if ok_sav:
+            for sid, score in sav_friend.items():
+                if sid not in friendships:
+                    friendships[sid] = (score, None)
 
-        # Merge with save file friendships
-        for sid, score in sav_friend.items():
-            if sid not in friendships:
-                friendships[sid] = (score, None)
+        if self._spirit_static_sim != sim or not self._spirit_static:
+            self._spirit_static = self._read_spirit_static(sim, sim_cls)
+            self._spirit_static_sim = sim
+        return update_spirit_dynamic(self._spirit_static, discovered, luring, friendships)
 
-        ap, anum, _ = self._read_tarray_hdr(sim + self.get_prop_offset(sim_cls, "All Spirit Entries"))
-        out: List[SpiritInfo] = []
-        if ap and 0 < anum < 500:
-            raw_entries = self.rpm(ap, anum * 496)
-            if raw_entries and len(raw_entries) >= anum * 496:
-                for i in range(anum):
-                    entry_addr = ap + i * 496
-                    str_ptr, str_len, _, sid, dn_idx = struct.unpack_from("<QIIiI", raw_entries, i * 496)
-                    code = self._read_fstr_data(str_ptr, str_len)
-                    dname = self.get_fname(dn_idx) or code
-                    self._spirit_name_cache[sid] = dname
-                    fval, faddr = friendships.get(sid, (None, None))
-
-                    # Read conditions at entry_addr + 0x100
-                    cond_addr = entry_addr + 0x100
-
-                    def _tarray_u8(sub_off: int) -> List[int]:
-                        p, n, _ = self._read_tarray_hdr(cond_addr + sub_off)
-                        return list(self.rpm(p, n) or b"") if p and 0 < n < 64 else []
-
-                    def _tarray_rows(sub_off: int) -> List[str]:
-                        p, n, _ = self._read_tarray_hdr(cond_addr + sub_off)
-                        rows: List[str] = []
-                        if p and 0 < n < 50:
-                            raw = self.rpm(p, n * 16) or b""
-                            for j in range(n):
-                                _, r_idx, _ = struct.unpack_from("<QII", raw, j * 16)
-                                r_name = self.get_fname(r_idx)
-                                if r_name:
-                                    rows.append(r_name)
-                        return rows
-
-                    def _tarray_i32(sub_off: int) -> List[int]:
-                        p, n, _ = self._read_tarray_hdr(cond_addr + sub_off)
-                        if p and 0 < n < 50:
-                            raw = self.rpm(p, n * 4) or b""
-                            return list(struct.unpack(f"<{n}i", raw[: n * 4]))
-                        return []
-
-                    locs = _tarray_u8(0x00)
-                    rel_locs = _tarray_u8(0x10)
-                    tods = _tarray_u8(0x20)
-                    acts = _tarray_u8(0x30)
-                    sounds = _tarray_rows(0x40)
-                    eq_spirits = _tarray_i32(0x50)
-                    wearing = _tarray_rows(0x70)
-                    mins_raw = self.rpm(cond_addr + 0x80, 4)
-                    mins = struct.unpack_from("<i", mins_raw, 0)[0] if mins_raw else 0
-
-                    # Category
-                    if sid in (901, 902) or (1 <= sid <= 25):
-                        cat = "Bedroom"
-                    elif 102 <= sid <= 113:
-                        cat = "Kitchen"
-                    elif 201 <= sid <= 211:
-                        cat = "Train"
-                    elif 301 <= sid <= 313:
-                        cat = "Garden"
-                    elif 401 <= sid <= 413:
-                        cat = "Library"
-                    else:
-                        cat = "Bedroom"
-
-                    loc_str = "/".join(LOC_NAMES.get(l, f"Loc {l}") for l in locs) if locs and locs != [4] else "Any Room"
-                    tod_str = "/".join(TOD_NAMES.get(t, f"TOD {t}") for t in tods) if tods else "Any Time"
-                    nook_str = "/".join(NOOK_NAMES.get(n, f"Spot {n}") for n in rel_locs) if rel_locs else "Any Spot"
-                    act_str = "/".join(ACT_NAMES.get(a, f"Act {a}") for a in acts) if acts else "Any Activity"
-                    snd_str = "/".join(SOUND_DISPLAY_NAMES.get(s, s) for s in sounds) if sounds else "Any Audio"
-                    dur_str = f"{mins}m" if mins > 0 else "Instant"
-
-                    clues_parts = [cat, tod_str, nook_str, act_str, snd_str]
-                    if eq_spirits:
-                        eq_names = [self._spirit_name_cache.get(eid, f"ID #{eid}") for eid in eq_spirits]
-                        clues_parts.append(f"Equip: {'/'.join(eq_names)}")
-                    if wearing:
-                        clues_parts.append(f"Decor: {'/'.join(wearing)}")
-                    clues_parts.append(f"({dur_str})")
-                    clues = " | ".join(clues_parts)
-
-                    out.append(
-                        SpiritInfo(
-                            spirit_id=sid,
-                            code_name=code,
-                            display_name=dname,
-                            discovered=sid in discovered,
-                            luring=sid in luring,
-                            friendship=fval,
-                            friendship_elem_addr=faddr,
-                            category=cat,
-                            required_tods=tods,
-                            required_locs=locs,
-                            required_rel_locs=rel_locs,
-                            required_acts=acts,
-                            required_sounds=sounds,
-                            required_equipped_spirits=eq_spirits,
-                            required_wearing=wearing,
-                            minutes=mins,
-                            clues_summary=clues,
-                        )
-                    )
-        out.sort(key=lambda s: s.spirit_id)
-        return out
-        out.sort(key=lambda s: s.spirit_id)
-        return out
+    def _add_discovered_ids_to_memory(self, spirit_ids: Sequence[int]) -> int:
+        sim = self.get_sim()
+        if not sim:
+            return 0
+        sim_cls = self._obj_cls(sim)
+        prop_off = self.get_prop_offset(sim_cls, "Spirit IDs discovered")
+        d_ptr, d_num, d_max = self._read_tarray_hdr(sim + prop_off)
+        if not d_ptr or d_num >= d_max or d_max <= 0:
+            return 0
+        raw = self.rpm(d_ptr, d_num * 4) or b""
+        curr = list(struct.unpack(f"<{d_num}i", raw)) if len(raw) == d_num * 4 else []
+        added = 0
+        for sid in spirit_ids:
+            if sid not in curr and d_num < d_max:
+                if self._write_fmt(d_ptr + d_num * 4, "i", int(sid)):
+                    curr.append(int(sid))
+                    d_num += 1
+                    added += 1
+        if added:
+            self._write_fmt(sim + prop_off + 8, "I", d_num)
+        return added
 
     def max_all_friendships(self, score: int = 999) -> int:
         val = max(0, int(score))
         spirits = self.get_spirits()
         count = 0
+        self.last_save_error = ""
 
         # 1. Update in-memory for all spirits with known element addresses
         for s in spirits:
             if s.friendship_elem_addr and self._write_fmt(s.friendship_elem_addr, "i", val):
                 count += 1
 
-        # 2. Update SCLS_Spiritdex.sav for all discovered spirits
-        disc_ids, f_map = self._read_spiritdex_file()
-        for s in spirits:
-            if s.discovered:
-                if s.spirit_id not in disc_ids:
-                    disc_ids.append(s.spirit_id)
-                f_map[s.spirit_id] = val
+        # 2. Update SCLS_Spiritdex.sav for all discovered spirits (never overwrite on parse failure)
+        ok, disc_ids, f_map, err = self._load_spiritdex()
+        if not ok:
+            self.last_save_error = err
+            return count
+        additions = [s.spirit_id for s in spirits if s.discovered]
+        disc_ids = merge_discovered_ids(disc_ids, additions)
+        f_map = merge_friendships(f_map, {s.spirit_id: val for s in spirits if s.discovered})
         self._save_spiritdex_file(disc_ids, f_map)
-
-        # 3. Save to SCLS_Spiritdex.sav is already cleanly performed above
         return max(count, len(disc_ids))
 
     def set_spirit_friendship(self, spirit_id: int, score: int) -> bool:
         val = max(0, int(score))
+        self.last_save_error = ""
         spirits = self.get_spirits()
         target = next((s for s in spirits if s.spirit_id == spirit_id), None)
 
@@ -1564,31 +2085,31 @@ class SpiritCityEngine:
         if target and target.friendship_elem_addr:
             mem_ok = self._write_fmt(target.friendship_elem_addr, "i", val)
 
-        disc_ids, f_map = self._read_spiritdex_file()
-        if target and target.discovered and spirit_id not in disc_ids:
-            disc_ids.append(spirit_id)
-        f_map[spirit_id] = val
-        sav_ok = self._save_spiritdex_file(disc_ids, f_map)
-
+        ok, disc_ids, f_map, err = self._load_spiritdex()
+        sav_ok = False
+        if ok:
+            if target and target.discovered:
+                disc_ids = merge_discovered_ids(disc_ids, [spirit_id])
+            f_map = merge_friendships(f_map, {spirit_id: val})
+            sav_ok = self._save_spiritdex_file(disc_ids, f_map)
+        else:
+            self.last_save_error = err
         return bool(mem_ok or sav_ok)
 
     def discover_spirit(self, spirit_id: int, friendship: int = 999) -> bool:
         val = max(0, int(friendship))
-        disc_ids, f_map = self._read_spiritdex_file()
-        if spirit_id not in disc_ids:
-            disc_ids.append(spirit_id)
-        f_map[spirit_id] = val
-        sav_ok = self._save_spiritdex_file(disc_ids, f_map)
+        self.last_save_error = ""
+        ok, disc_ids, f_map, err = self._load_spiritdex()
+        sav_ok = False
+        if ok:
+            disc_ids = merge_discovered_ids(disc_ids, [spirit_id])
+            f_map = merge_friendships(f_map, {spirit_id: val})
+            sav_ok = self._save_spiritdex_file(disc_ids, f_map)
+        else:
+            self.last_save_error = err
 
+        self._add_discovered_ids_to_memory([spirit_id])
         if sim := self.get_sim():
-            sim_cls = self._obj_cls(sim)
-            d_ptr, d_num, d_max = self._read_tarray_hdr(sim + self.get_prop_offset(sim_cls, "Spirit IDs discovered"))
-            if d_ptr and d_num < d_max:
-                raw = self.rpm(d_ptr, d_num * 4) or b""
-                curr_ids = list(struct.unpack(f"<{d_num}i", raw)) if len(raw) == d_num * 4 else []
-                if spirit_id not in curr_ids:
-                    self._write_fmt(d_ptr + d_num * 4, "i", spirit_id)
-                    self._write_fmt(sim + self.get_prop_offset(sim_cls, "Spirit IDs discovered") + 8, "i", d_num + 1)
             try:
                 self._call_named(sim, "Retroactively Unlock Spirit Achievements")
             except Exception:
@@ -1597,18 +2118,24 @@ class SpiritCityEngine:
 
     def discover_all_spirits(self, friendship: int = 999) -> int:
         val = max(0, int(friendship))
+        self.last_save_error = ""
         spirits = self.get_spirits()
         all_ids = (
             [s.spirit_id for s in spirits]
             if spirits
             else list(range(1, 26)) + [901, 902] + list(range(102, 114)) + list(range(201, 212)) + list(range(301, 314)) + list(range(401, 414))
         )
-        f_map = {sid: val for sid in all_ids}
-        self._save_spiritdex_file(all_ids, f_map)
+        ok, _, _, err = self._load_spiritdex()
+        if ok:
+            f_map = {sid: val for sid in all_ids}
+            self._save_spiritdex_file(all_ids, f_map)
+        else:
+            self.last_save_error = err
 
         for s in spirits:
             if s.friendship_elem_addr:
                 self._write_fmt(s.friendship_elem_addr, "i", val)
+        self._add_discovered_ids_to_memory(all_ids)
 
         if sim := self.get_sim():
             try:
@@ -1654,6 +2181,7 @@ class SpiritCityEngine:
     def get_snapshot(self) -> GameSnapshot:
         if not self.is_alive():
             return GameSnapshot(attached=False)
+        self.keep_alive()
 
         pc = self.get_pc()
         if not pc:
@@ -1697,9 +2225,15 @@ class SpiritCityEngine:
         disc_cnt = tot_spirits = 0
         if sim := self.get_sim():
             sim_cls = self._obj_cls(sim)
-            is_luring = bool(self.read_b(sim + self.get_prop_offset(sim_cls, "isLuring")))
-            disc_cnt = self.read_i(sim + self.get_prop_offset(sim_cls, "Spirit IDs discovered") + 8)
-            tot_spirits = self.read_i(sim + self.get_prop_offset(sim_cls, "All Spirit Entries") + 8)
+            luring_flag, disc_cnt, tot_spirits = self._read_offsets(
+                sim,
+                (
+                    (self.get_prop_offset(sim_cls, "isLuring"), "B"),
+                    (self.get_prop_offset(sim_cls, "Spirit IDs discovered") + 8, "i"),
+                    (self.get_prop_offset(sim_cls, "All Spirit Entries") + 8, "i"),
+                ),
+            )
+            is_luring = bool(luring_flag)
 
         _, p_v2, p_tmr, p_sw = self._get_pomodoro_widgets()
         p_st = p_loops = p_seg = t_st = sw_st = sw_sec = 0
